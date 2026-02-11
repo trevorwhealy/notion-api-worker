@@ -1,5 +1,5 @@
 import { fetchPageById, fetchTableData, fetchNotionUsers } from "../api/notion";
-import { parsePageId, getNotionValue } from "../api/utils";
+import { parsePageId, getNotionValue, getRecordValue } from "../api/utils";
 import {
   RowContentType,
   CollectionType,
@@ -9,6 +9,21 @@ import {
 } from "../api/types";
 import { createResponse } from "../response";
 
+const resolveBlockValue = (block: any) => {
+  const normalized = getRecordValue<any>(block);
+  if (!normalized) return undefined;
+  if (normalized.properties) return normalized;
+  if (normalized.value && normalized.value.properties) return normalized.value;
+  if (
+    normalized.value &&
+    normalized.value.value &&
+    normalized.value.value.properties
+  ) {
+    return normalized.value.value;
+  }
+  return normalized;
+};
+
 export const getTableData = async (
   collection: CollectionType,
   collectionViewId: string,
@@ -16,23 +31,52 @@ export const getTableData = async (
   blockData?: BlockType,
   raw?: boolean
 ) => {
+  const collectionValue = getRecordValue<any>(collection);
+
   const table = await fetchTableData(
-    collection.value.id,
+    collectionValue.id,
     collectionViewId,
     notionToken,
     blockData
   );
 
-  const collectionRows = collection.value.schema;
+  const collectionRows = collectionValue.schema;
   const collectionColKeys = Object.keys(collectionRows);
 
-  const tableArr: RowType[] = table.result.reducerResults.collection_group_results.blockIds.map(
-    (id: string) => table.recordMap.block[id]
-  );
+  const blockIds =
+    table.result.reducerResults.collection_group_results.blockIds || [];
+
+  const firstBlockId = blockIds[0];
+  if (firstBlockId) {
+    const firstRaw = table.recordMap.block[firstBlockId];
+    const firstResolved = resolveBlockValue(firstRaw);
+    console.log(
+      `[table-debug] firstId=${firstBlockId} rawKeys=${Object.keys(
+        firstRaw || {}
+      ).join(",")} resolvedKeys=${Object.keys(firstResolved || {}).join(
+        ","
+      )} hasProps=${Boolean(
+        firstResolved && firstResolved.properties
+      )}`
+    );
+  }
+
+  const tableArr: any[] = blockIds
+    .map((id: string) => resolveBlockValue(table.recordMap.block[id]))
+    .filter(Boolean);
 
   const tableData = tableArr.filter(
-    (b) =>
-      b.value && b.value.properties && b.value.parent_id === collection.value.id
+    (b) => b && b.properties && b.parent_id === collectionValue.id
+  );
+
+  const parentIds = tableArr
+    .map((b) => (b ? b.parent_id : undefined))
+    .filter(Boolean)
+    .slice(0, 5)
+    .join(",");
+
+  console.log(
+    `[table] ids=${tableArr.length} filtered=${tableData.length} collection=${collectionValue.id} sampleParentIds=${parentIds}`
   );
 
   type Row = { id: string; [key: string]: RowContentType };
@@ -40,13 +84,15 @@ export const getTableData = async (
   const rows: Row[] = [];
 
   for (const td of tableData) {
-    let row: Row = { id: td.value.id };
+    let row: Row = { id: td.id };
 
     for (const key of collectionColKeys) {
-      const val = td.value.properties[key];
+      const val = td.properties[key];
       if (val) {
         const schema = collectionRows[key];
-        row[schema.name] = raw ? val : getNotionValue(val, schema.type, td);
+        row[schema.name] = raw
+          ? val
+          : getNotionValue(val, schema.type, { value: td } as any);
         if (schema.type === "person" && row[schema.name]) {
           const users = await fetchNotionUsers(row[schema.name] as string[]);
           row[schema.name] = users as any;
@@ -70,21 +116,43 @@ export async function tableRoute(req: HandlerRequest) {
       401
     );
 
-  const collection = Object.keys(page.recordMap.collection).map(
+  const collection = getRecordValue<CollectionType>(
+    Object.keys(page.recordMap.collection).map(
     (k) => page.recordMap.collection[k]
-  )[0];
+    )[0]
+  );
 
-  const collectionView: {
+  const collectionView = getRecordValue<{
     value: { id: CollectionType["value"]["id"] };
-  } = Object.keys(page.recordMap.collection_view).map(
+  }>(
+    Object.keys(page.recordMap.collection_view).map(
     (k) => page.recordMap.collection_view[k]
-  )[0];
+    )[0]
+  );
 
-  const blockData = page.recordMap.block[pageId!];
+  const blockData = getRecordValue<BlockType>(page.recordMap.block[pageId!]) as any;
+  const collectionId = (collection as any)?.id || (collection as any)?.value?.id;
+  const collectionViewId =
+    (collectionView as any)?.id || (collectionView as any)?.value?.id;
+
+  console.log(
+    `[tableRoute] page=${pageId} collection=${collectionId} view=${collectionViewId}`
+  );
+
+  if (!collection || !collectionView || !collectionId || !collectionViewId) {
+    return createResponse(
+      JSON.stringify({
+        error: "Failed to resolve collection or collection view",
+        pageId,
+      }),
+      {},
+      500
+    );
+  }
 
   const { rows } = await getTableData(
     collection,
-    collectionView.value.id,
+    collectionViewId as string,
     req.notionToken,
     blockData
 

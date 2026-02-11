@@ -16,6 +16,42 @@ export const parsePageId = (id: string) => {
   }
 };
 
+// Notion has started returning some recordMap entries wrapped with one or
+// more `{ value, role }` envelopes. Normalize to the inner record object.
+export const normalizeNotionRecord = <T = any>(record: any): T => {
+  let current = record;
+
+  while (
+    current &&
+    typeof current === "object" &&
+    current.value &&
+    typeof current.value === "object" &&
+    (Object.prototype.hasOwnProperty.call(current, "role") ||
+      (Object.keys(current).length === 1 &&
+        Object.prototype.hasOwnProperty.call(current, "value")))
+  ) {
+    current = current.value;
+  }
+
+  return current as T;
+};
+
+export const getRecordValue = <T = any>(record: any): T | undefined => {
+  const normalized = normalizeNotionRecord<any>(record);
+  if (!normalized) return undefined;
+
+  if (
+    typeof normalized === "object" &&
+    normalized.value &&
+    typeof normalized.value === "object" &&
+    Object.prototype.hasOwnProperty.call(normalized, "role")
+  ) {
+    return normalized.value as T;
+  }
+
+  return normalized as T;
+};
+
 export const getNotionValue = (
   val: DecorationType[],
   type: ColumnType,
@@ -67,7 +103,9 @@ export const getNotionValue = (
           );
 
           url.searchParams.set("table", "block");
-          url.searchParams.set("id", row.value.id);
+          const rowId =
+            (row as any)?.value?.id || (row as any)?.id || "";
+          url.searchParams.set("id", rowId);
           url.searchParams.set("cache", "v2");
 
           return { name: v[0] as string, url: url.toString(), rawUrl };
